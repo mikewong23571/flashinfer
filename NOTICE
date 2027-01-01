@@ -46,3 +46,11 @@ and FlashInfer PR #4266 provenance. The fixed-order batched GEMM retains
 code derived from batch_invariant_ops, Copyright 2025 Thinking Machines Lab,
 under the MIT License (licenses/LICENSE.batch-invariant-ops.txt).
 Pinned sources and modifications: flashinfer/experimental/hc_sum_sm100/SOURCES.md.
+
+-------------------------------------------------------------------------------------------------
+Fork modifications (branch sm89-overvram)
+Copyright (c) 2026-2027 mikewong23571 (SM89 Over-VRAM fork extensions)
+Licensed under the Apache License, Version 2.0.
+- O_DIRECT pread fallback on ENOSYS/EPERM in flashinfer/experimental/b12x/loader/_bounce.c
+- PIX-paired DCP2 posted-write Top-512 merge and Q-exchange kernels and on-demand nvcc loader
+  in flashinfer/experimental/b12x/comm/pcie/{dcp_pix_topk_merge.cu,pcie_dcp_pix_merge.py}
