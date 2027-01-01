@@ -146,17 +146,17 @@ static bounce_ring_t* bounce_create(int device, unsigned depth, failure_t* failu
      it faults in can come from CMA, and a page it holds cannot migrate, so a later
      io_uring registration fails with EFAULT. */
   error = io_uring_queue_init(BOUNCE_SLOTS, &ring->ring, 0);
-  if (error < 0) {
+  if (error < 0 && error != -ENOSYS && error != -EPERM) {
     error = -error;
     goto failed;
   }
-  ring->ring_ready = true;
+  ring->ring_ready = (error == 0);
   struct iovec buffers[BOUNCE_SLOTS];
   for (unsigned i = 0; i < BOUNCE_SLOTS; i++) {
     buffers[i] = (struct iovec){ring->buffers + (size_t)i * BOUNCE_SLOT_BYTES, BOUNCE_SLOT_BYTES};
     ring->free_slots[ring->free_count++] = i;
   }
-  error = io_uring_register_buffers(&ring->ring, buffers, BOUNCE_SLOTS);
+  error = ring->ring_ready ? io_uring_register_buffers(&ring->ring, buffers, BOUNCE_SLOTS) : 0;
   if (error < 0) {
     error = -error;
     goto failed;
@@ -195,7 +195,7 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
 #else
   if (ring->poisoned) {
     snprintf(failure->message, sizeof(failure->message),
-             "io_uring bounce executor is unusable after a submission/completion failure");
+             "bounce executor is unusable after a previous failure");
     return false;
   }
   for (size_t i = 0; i < count; i++) {
@@ -254,17 +254,42 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
         slot->job.rows = BOUNCE_SLOT_BYTES / (2 * slot->job.bytes);
       slot->required = slot->delta + (slot->job.rows - 1) * job->source_stride + slot->job.bytes;
       unsigned length = (slot->required + IO_ALIGNMENT - 1) & ~(size_t)(IO_ALIGNMENT - 1);
-      struct io_uring_sqe* sqe = io_uring_get_sqe(&ring->ring);
-      if (!sqe) {
-        snprintf(failure->message, sizeof(failure->message),
-                 "io_uring bounce SQ capacity exhausted");
-        ring->poisoned = true;
-        break;
+      if (!ring->ring_ready) {
+        /* Fallback when io_uring is unavailable (e.g., Linux 4.18 or seccomp ENOSYS):
+           retain O_DIRECT alignment, pinned bounce slots, and async CUDA copies. */
+        ssize_t got;
+        do {
+          got = pread(job->fd, ring->buffers + (size_t)index * BOUNCE_SLOT_BYTES, length, aligned);
+        } while (got < 0 && errno == EINTR);
+        if (got < 0 || (size_t)got < slot->required) {
+          snprintf(failure->message, sizeof(failure->message), "bounce O_DIRECT pread: %s",
+                   got < 0 ? strerror(errno) : "short read");
+          pthread_mutex_lock(&ring->mutex);
+          ring->free_slots[ring->free_count++] = index;
+          pthread_mutex_unlock(&ring->mutex);
+          break;
+        }
+        ring->reads++;
+        ring->physical_bytes += got;
+        pthread_mutex_lock(&ring->mutex);
+        ring->ready_slots[ring->tail++ % BOUNCE_SLOTS] = index;
+        ring->ready_count++;
+        ring->copying++;
+        pthread_cond_signal(&ring->ready);
+        pthread_mutex_unlock(&ring->mutex);
+      } else {
+        struct io_uring_sqe* sqe = io_uring_get_sqe(&ring->ring);
+        if (!sqe) {
+          snprintf(failure->message, sizeof(failure->message),
+                   "io_uring bounce SQ capacity exhausted");
+          ring->poisoned = true;
+          break;
+        }
+        io_uring_prep_read_fixed(sqe, job->fd, ring->buffers + (size_t)index * BOUNCE_SLOT_BYTES,
+                                 length, aligned, index);
+        io_uring_sqe_set_data64(sqe, index);
+        pending++;
       }
-      io_uring_prep_read_fixed(sqe, job->fd, ring->buffers + (size_t)index * BOUNCE_SLOT_BYTES,
-                               length, aligned, index);
-      io_uring_sqe_set_data64(sqe, index);
-      pending++;
       within += slot->job.bytes;
       if (within == job->bytes) {
         row += slot->job.rows;
@@ -335,7 +360,7 @@ static bool bounce_execute(bounce_ring_t* ring, read_job_t* jobs, size_t count,
   pthread_mutex_unlock(&ring->mutex);
   if (!cuda_ok(cudaStreamSynchronize(ring->stream), "complete checkpoint metadata copies", failure))
     ring->poisoned = true;
-  if (ring->poisoned) {
+  if (ring->poisoned && ring->ring_ready) {
     /* Drain submitted reads above; never submit SQEs left by a failed submit. */
     io_uring_queue_exit(&ring->ring);
     ring->ring_ready = false;
